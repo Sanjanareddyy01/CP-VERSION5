@@ -2319,11 +2319,19 @@ function grid(p){
     for(var d=0;d<DAYS.length;d++) row.days[DAYS[d]]=[];
     g.push(row);
   }
+  var unknownDays=[];
   p.riders.forEach(function(r){
     var row=g[r.seat-1]; if(!row) return;
     var c=cus(r.cus); if(!c) return;
-    var leg=c.legs[p.leg]; if(!leg) return;
-    leg.days.forEach(function(d){ row.days[d].push(r.cus); });
+    var leg=c.legs[p.leg]; if(!leg || !leg.days) return;
+    leg.days.forEach(function(d){
+      /* A day this grid has no column for must never throw. row.days[d] being
+         undefined used to take down the whole repaint from inside a .then, which
+         left the panel looking disconnected while the data sat loaded. Collect it
+         and let the caller show it instead. */
+      if(!row.days[d]){ if(unknownDays.indexOf(d)<0) unknownDays.push(d); return; }
+      row.days[d].push(r.cus);
+    });
   });
   g.forEach(function(row){
     DAYS.forEach(function(d){
@@ -2332,7 +2340,7 @@ function grid(p){
     });
   });
   var cells=p.seater*DAYS.length;
-  return { rows:g, gaps:gaps, clash:clash, cells:cells,
+  return { rows:g, gaps:gaps, clash:clash, cells:cells, unknownDays:unknownDays,
            filled:cells-gaps.length, full:gaps.length===0 && clash.length===0 };
 }
 /* D3 packing: where should this rider sit?
@@ -13817,6 +13825,143 @@ function remember(){
   catch(e){}
 }
 
+/* ---------------------------------------------------------------
+   CONNECTION DIAGNOSIS
+
+   "It will not connect" has about six causes and the browser tells you almost
+   nothing: a blocked cross-origin reply, a sign-in redirect and a dead host all
+   surface as the same opaque TypeError. So rather than one failing request, this
+   runs two deliberate probes and reads the SHAPE of what comes back.
+
+     probe 1  ?fn=waitCount   needs no secret word, returns no customer data.
+                              It separates "the deployment is unreachable or the
+                              code is broken" from "the secret word is wrong".
+     probe 2  ?fn=adminPools  only runs if probe 1 answered. Tests the key.
+
+   What each probe can return, and what it means:
+     - fetch rejects                 -> access is not Anyone, or address is wrong
+     - body starts with "<"          -> an HTML page, i.e. Google sign-in or a
+                                        script error page, not our JSON
+     - JSON with ok:false            -> the backend ran and refused; read .error
+     - JSON with ok:true             -> that layer is fine
+   --------------------------------------------------------------- */
+var DIAG = { running:false, steps:[], done:false };
+
+function diagFetch(url){
+  /* Resolve for every outcome; a rejected promise is itself a finding. */
+  return fetch(url).then(function(r){
+    return r.text().then(function(body){
+      return { reached:true, status:r.status, finalUrl:r.url||'', body:body };
+    });
+  }).catch(function(err){
+    return { reached:false, error:(err && err.message) || String(err) };
+  });
+}
+
+function diagRead(res){
+  if(!res.reached) return { kind:'unreachable', detail:res.error };
+  var b = String(res.body||'').trim();
+  if(!b) return { kind:'empty', detail:'HTTP '+res.status+', empty body' };
+  if(b.charAt(0)==='<'){
+    var signin = /accounts\.google\.com|ServiceLogin|Sign in/i.test(b) ||
+                 /accounts\.google\.com/i.test(res.finalUrl);
+    return { kind: signin ? 'signin' : 'htmlerror',
+             detail:'HTTP '+res.status+(res.finalUrl?' at '+res.finalUrl:'') };
+  }
+  try {
+    var j = JSON.parse(b);
+    return { kind: j.ok ? 'ok' : 'refused', detail:(j && j.error) || '', json:j };
+  } catch(e){
+    return { kind:'notjson', detail:b.slice(0,160) };
+  }
+}
+
+function runDiagnosis(){
+  var url = (LIVE.url||'').trim(), key = (LIVE.key||'').trim();
+  DIAG = { running:true, steps:[], done:false };
+  safeRepaint();
+
+  var add=function(t,s,m){ DIAG.steps.push({t:t,s:s,m:m}); };
+
+  /* Cheap checks that need no network at all. */
+  if(!url){ add('The address','bad','Nothing is filled in.'); DIAG.running=false; DIAG.done=true; safeRepaint(); return; }
+  if(!/^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec$/.test(url)){
+    if(/\/dev$/.test(url))
+      add('The address','bad','This is the /dev link. It only works while you are signed in '+
+        'to the Apps Script editor, so the panel can never use it. Use the /exec one from '+
+        'Deploy, then Manage deployments.');
+    else if(/\/exec\/?$/.test(url))
+      add('The address','warn','It ends in /exec but does not match the usual shape. '+
+        'Check for a stray space or a missing character.');
+    else
+      add('The address','bad','It does not end in /exec. Copy the Web app URL from '+
+        'Deploy, then Manage deployments.');
+  } else {
+    add('The address','ok','Correct shape, ending in /exec.');
+  }
+  if(!key) add('The secret word','warn','Nothing is filled in, so the admin screens will be refused.');
+
+  var base = url + (url.indexOf('?')>=0?'&':'?');
+  diagFetch(base+'fn=waitCount').then(function(r1){
+    var a = diagRead(r1);
+
+    if(a.kind==='unreachable'){
+      add('Reaching the script','bad',
+        'The browser got nothing back ('+a.detail+'). The deployment’s access is almost '+
+        'certainly not set to Anyone. In Apps Script: Deploy, Manage deployments, the pencil '+
+        'icon, then set "Who has access" to Anyone — not "Anyone with Google account". '+
+        'If it already says Anyone, the address itself is wrong.');
+      DIAG.running=false; DIAG.done=true; safeRepaint(); return;
+    }
+    if(a.kind==='signin'){
+      add('Reaching the script','bad',
+        'Google answered with a sign-in page instead of data. "Who has access" is set to '+
+        '"Anyone with Google account" or narrower. Set it to Anyone and deploy again.');
+      DIAG.running=false; DIAG.done=true; safeRepaint(); return;
+    }
+    if(a.kind==='htmlerror'){
+      add('Reaching the script','bad',
+        'The script answered with an error page rather than data ('+a.detail+'). That usually '+
+        'means the project failed to run: a file that does not belong in Apps Script, or a '+
+        'paste that did not complete. Open the script and press Run on setup() — the editor '+
+        'will name the line.');
+      DIAG.running=false; DIAG.done=true; safeRepaint(); return;
+    }
+    if(a.kind==='notjson' || a.kind==='empty'){
+      add('Reaching the script','bad','Something answered, but not with JSON: '+a.detail);
+      DIAG.running=false; DIAG.done=true; safeRepaint(); return;
+    }
+
+    add('Reaching the script','ok','The deployment is live and the code runs.');
+
+    /* The script is fine. Anything left is the secret word. */
+    return diagFetch(base+'fn=adminPools&key='+encodeURIComponent(key)).then(function(r2){
+      var b = diagRead(r2);
+      if(b.kind==='ok'){
+        add('The secret word','ok','Accepted. The panel should connect now — press Connect.');
+      } else if(b.kind==='refused'){
+        if(/not configured/i.test(b.detail))
+          add('The secret word','bad',
+            'The script has no ADMIN_KEY at all. It lives in Project Settings, Script '+
+            'Properties — NOT in Code.gs. Add a property named exactly ADMIN_KEY with your '+
+            'secret word as its value.');
+        else if(/wrong or missing/i.test(b.detail))
+          add('The secret word','bad',
+            'The script has an ADMIN_KEY, but not this one. The two must match exactly, '+
+            'including case and dashes. Check for a trailing space in the Script Property.');
+        else
+          add('The secret word','bad','The script refused: '+b.detail);
+      } else {
+        add('The secret word','bad','Unexpected reply while testing the key ('+b.kind+'). '+b.detail);
+      }
+      DIAG.running=false; DIAG.done=true; safeRepaint();
+    });
+  }).catch(function(err){
+    add('Diagnosis','bad','The check itself failed: '+((err&&err.message)||String(err)));
+    DIAG.running=false; DIAG.done=true; safeRepaint();
+  });
+}
+
 /* GET for reads. */
 function sheetGet(fn, extra){
   var q = Object.assign({fn:fn, key:LIVE.key}, extra||{});
@@ -13836,6 +13981,88 @@ function fmtSheetTime(v){
     return s.slice(11, 16) + ' UTC (sheet time cell)';
   }
   return s;
+}
+
+/* ---------------------------------------------------------------
+   READING THE DAYS COLUMN
+
+   This is a straight port of parseDaysFromLead_ in Pooling.gs, and it has to stay
+   one. The sheet does not hold tidy day lists. Real values in it include:
+
+     "Monday to Friday"
+     "Mon to Fri"
+     "Tue, Thu"
+     "Sat, Sun"
+     "5:30 AM: Tue, Wed, Thu, Fri / 9:30 AM: Mon to Fri"
+
+   The panel used to do String(Days).split(','), which turns the last of those into
+   tokens like "Fri / 9:30 AM: Mon to Fri". grid() then looked up row.days[token],
+   got undefined, and threw on .push — killing the repaint AFTER the data had
+   already arrived. The panel stayed on "Nothing is connected yet" while LIVE.data
+   sat there, fully populated and correct.
+
+   Rules, matching the backend exactly:
+     - split into segments on  ·  /  ;  and newlines; read each, union the results
+     - a range needs exactly two day tokens joined by an explicit to/through/till/
+       until/-/–/—, so "Mon-Wed-Fri" is three days, not four
+     - a comma list is never widened into a range
+     - Saturday or Sunday anywhere means no weekday pool at all
+     - single letters are not days: "T" is ambiguous, and a wrong day is worse
+       than no day
+   --------------------------------------------------------------- */
+var DAY_CANON = [
+  { key:'Mon', re:/^(?:mon|monday)$/i },
+  { key:'Tue', re:/^(?:tue|tues|tuesday)$/i },
+  { key:'Wed', re:/^(?:wed|weds|wednesday)$/i },
+  { key:'Thu', re:/^(?:thu|thur|thurs|thursday)$/i },
+  { key:'Fri', re:/^(?:fri|friday)$/i }
+];
+var DAY_WORD_RE = /(?:^|[^a-z])(?:mon|monday|tue|tues|tuesday|wed|weds|wednesday|thu|thur|thurs|thursday|fri|friday|sat|saturday|sun|sunday)(?:$|[^a-z])/i;
+var WEEKEND_RE  = /(?:^|[^a-z])(?:sat|saturday|sun|sunday)(?:$|[^a-z])/i;
+var RANGE_SEP_RE= /^\s*(?:to|through|till|until|-|–|—)\s*$/i;
+
+function canonDay(w){
+  for(var i=0;i<DAY_CANON.length;i++) if(DAY_CANON[i].re.test(w)) return DAY_CANON[i].key;
+  return '';
+}
+function dayTokens(s){
+  var re=/[a-z]+/gi, m, out=[], lastEnd=0;
+  while((m=re.exec(s))!==null){
+    var key=canonDay(m[0]);
+    if(key){ out.push({key:key, sep:s.slice(lastEnd,m.index)}); lastEnd=m.index+m[0].length; }
+  }
+  return out;
+}
+function daysInSegment(seg){
+  var toks=dayTokens(seg);
+  if(!toks.length) return null;
+  var set={};
+  if(toks.length===2 && RANGE_SEP_RE.test(toks[1].sep)){
+    var a=DAYS.indexOf(toks[0].key), b=DAYS.indexOf(toks[1].key);
+    if(a<0||b<0||a>b) return null;
+    for(var i=a;i<=b;i++) set[DAYS[i]]=true;
+    return set;
+  }
+  toks.forEach(function(t){ set[t.key]=true; });
+  return set;
+}
+/* daysField: the Days cell. otherTimings: the Other timings cell, which wins only
+   when it actually names a day. Returns [] for weekend-only or unreadable text, and
+   the full week when neither field carries any day text. */
+function parseDaysCell(daysField, otherTimings){
+  var ot=String(otherTimings||'').trim(), dy=String(daysField||'').trim();
+  var src = DAY_WORD_RE.test(ot) ? ot : dy;
+  if(!src) return DAYS.slice();
+  if(WEEKEND_RE.test(src)) return [];
+  var segs=src.split(/[·\/;\n\r]+/), union={}, readAny=false;
+  for(var i=0;i<segs.length;i++){
+    var got=daysInSegment(segs[i]);
+    if(!got) continue;
+    readAny=true;
+    for(var k in got) if(got[k]) union[k]=true;
+  }
+  if(!readAny) return [];
+  return DAYS.filter(function(d){ return union[d]; });
 }
 
 function syncLiveSheetData(){
@@ -13881,10 +14108,11 @@ function syncLiveSheetData(){
         /* One Days column covers both legs, but a rider only travels a leg they booked a
            time for. Copying Days onto both legs regardless invented an evening booking for
            every morning-only rider, which is why chainCost never reached its 'one way'
-           tier and the round-trip term was stuck at zero. */
-        loginDays: (loginFmt && r['Days']) ? String(r['Days']).split(',').map(function(s){return s.trim();}).filter(Boolean) : [],
+           tier and the round-trip term was stuck at zero.
+           parseDaysCell, not split(','): see the note above it. */
+        loginDays: loginFmt ? parseDaysCell(r['Days'], r['Other timings']) : [],
         logoutAt: logoutFmt,
-        logoutDays: (logoutFmt && r['Days']) ? String(r['Days']).split(',').map(function(s){return s.trim();}).filter(Boolean) : [],
+        logoutDays: logoutFmt ? parseDaysCell(r['Days'], r['Other timings']) : [],
         reached: +r['Step'] >= 5 ? 'allset' : +r['Step'] >= 4 ? 'price' : +r['Step'] >= 3 ? 'timings' : +r['Step'] >= 2 ? 'office' : 'pickup',
         dropNote: isWait ? 'Location outside service area. Added to waitlist.' : '',
         at: r['Updated'] || r['Created'] || '',
@@ -14251,13 +14479,41 @@ function pullSheet(quiet){
       LIVE.data = d;
       LIVE.at = nowStamp();
       remember();
-      syncLiveSheetData();
+      /* Reading the reply and drawing it are separate failures and must be reported
+         separately. They used to share one try-less block inside this .then: a throw
+         while drawing jumped to the .catch below, which only sets LIVE.err when there
+         is no data — and there WAS data. So the panel kept saying "Nothing is
+         connected yet" with a complete, correct payload loaded, busy stuck true, and
+         nothing on screen to say why. A render fault now names itself and never
+         disguises itself as a connection fault. */
+      try {
+        syncLiveSheetData();
+      } catch(e){
+        LIVE.err = 'The spreadsheet answered correctly and the data is loaded, but the '+
+          'panel could not read it: ' + ((e && e.message) || String(e)) +
+          '. This is a fault in the panel, not in your sheet or your deployment.';
+      }
     }
-    safeRepaint();
+    try { safeRepaint(); }
+    catch(e){
+      LIVE.err = (LIVE.err ? LIVE.err + ' ' : '') +
+        'Drawing the screen failed: ' + ((e && e.message) || String(e)) + '.';
+      try { if(typeof paint === 'function') paint(); } catch(e2){}
+    }
   }).catch(function(err){
     LIVE.busy = false;
     if(!LIVE.data){
-      LIVE.err = 'Could not reach the spreadsheet. Check connection and ensure deployment is set to Anyone.';
+      /* A browser gives almost nothing away here: a blocked cross-origin response and a
+         dead host both arrive as the same opaque TypeError. Rather than one generic
+         sentence, name the handful of causes that actually produce it, in the order they
+         are worth checking, so the next step is obvious. */
+      var reason = (err && err.message) ? err.message : 'no detail from the browser';
+      LIVE.err = 'The browser could not read a reply from that address (' + reason + '). ' +
+        'In order of likelihood: the deployment’s access is not set to Anyone; the address ' +
+        'is a /dev link rather than the /exec one; the code was saved but not redeployed as ' +
+        'a new version; or the script threw before it could answer. ' +
+        'Open the address in a new tab with ?fn=waitCount on the end — that endpoint needs ' +
+        'no secret word, so whatever comes back tells you which of those it is.';
     }
     safeRepaint();
   });
@@ -14337,21 +14593,44 @@ function SCRconn(){
     '<input class="tx2" id="connurl" placeholder="https://script.google.com/macros/s/…/exec" '+
       'value="'+esc(LIVE.url)+'" autocomplete="off" spellcheck="false">'+
     '<div class="sechd">The secret word</div>'+
-    '<p class="psub" style="margin:-4px 0 10px">The one you put into <b>ADMIN_KEY</b> near the top '+
-    'of Code.gs. Riders never send it. This panel does, and it is what stops a stranger who finds '+
-    'the address from reading every customer’s name and number.</p>'+
+    /* This used to say "near the top of Code.gs", which is where the key is NOT. There is
+       no constant and no fallback: getAdminSecret_ reads Script Properties and nothing
+       else, so a key typed into Code.gs produces "Admin secret is not configured" and no
+       obvious reason why. */
+    '<p class="psub" style="margin:-4px 0 10px">In Apps Script: <b>Project Settings</b>, then '+
+    '<b>Script Properties</b>, the property named <b>ADMIN_KEY</b>. It is not in Code.gs — '+
+    'a key typed into the code itself is never read. Riders never send it. This panel does, '+
+    'and it is what stops a stranger who finds the address from reading every customer’s '+
+    'name and number.</p>'+
     '<input class="tx2" id="connkey" placeholder="your secret word" value="'+esc(LIVE.key)+'" '+
       'autocomplete="off" spellcheck="false">'+
     '<div class="rfoot" style="margin-top:14px">'+
       '<span class="id">Auto-refresh every 20 seconds. Data is securely fetched directly into this browser.</span>'+
       '<span class="sp"></span>'+
       (liveOn()?'<button class="bt sm" data-disconnect="1" style="margin-right:6px">Disconnect</button>':'')+
+      '<button class="bt sm" data-diag="1" style="margin-right:6px"'+(DIAG.running?' disabled':'')+'>'+
+        (DIAG.running?'Checking…':'Why won’t it connect?')+'</button>'+
       '<button class="bt pri" data-connect="1"'+(LIVE.busy?' disabled':'')+'>'+
         (LIVE.busy?'Checking…':'Connect')+'</button>'+
     '</div></div>';
 
   if(LIVE.err) h += '<div class="why bad">'+ic('warn')+'<div><b>That did not work.</b> '+
     esc(LIVE.err)+'</div></div>';
+
+  /* The diagnosis. Each line is one layer, in the order a request passes through
+     them, so the first red line is the thing to fix. */
+  if(DIAG.running || DIAG.done){
+    h += '<div class="sechd">What is actually wrong</div>'+
+      '<p class="psub" style="margin:-4px 0 10px">Two test requests, read in order. The first '+
+      'red line below is the one to fix — the ones under it cannot pass until it does.</p>';
+    DIAG.steps.forEach(function(s){
+      h += '<div class="why '+(s.s==='ok'?'good':s.s==='warn'?'warn':'bad')+'" style="margin-top:8px">'+
+        ic(s.s==='ok'?'ok':'warn')+'<div><b>'+esc(s.t)+'.</b> '+esc(s.m)+'</div></div>';
+    });
+    if(DIAG.running) h += '<div class="note2" style="margin-top:8px">Still checking…</div>';
+    else if(!DIAG.steps.some(function(s){ return s.s==='bad'; }))
+      h += '<div class="note2" style="margin-top:8px">Nothing failed. Press <b>Connect</b>.</div>';
+  }
 
   if(liveOn()){
     var d = LIVE.data;
@@ -14725,7 +15004,7 @@ function stepTag(n){
  *  Event Listeners
  * ------------------------------------------------------------------ */
 document.addEventListener('click', function(ev){
-  var t = ev.target.closest('[data-connect],[data-disconnect],[data-pull],[data-payok],[data-payno],[data-regsub],[data-usrsub],[data-regwait],[data-regpool],[data-setdate]');
+  var t = ev.target.closest('[data-connect],[data-disconnect],[data-diag],[data-pull],[data-payok],[data-payno],[data-regsub],[data-usrsub],[data-regwait],[data-regpool],[data-setdate]');
   if(!t) return;
   var d = t.dataset;
 
@@ -14766,6 +15045,16 @@ document.addEventListener('click', function(ev){
     LIVE.key = (k && k.value || '').trim() || DEFAULT_KEY;
     remember();
     pullSheet(false);
+    return;
+  }
+
+  if(d.diag){
+    /* Read the boxes first: the diagnosis must test what is on screen, not what
+       was saved on some earlier visit. */
+    var du = document.getElementById('connurl'), dk = document.getElementById('connkey');
+    if(du) LIVE.url = (du.value||'').trim();
+    if(dk) LIVE.key = (dk.value||'').trim();
+    runDiagnosis();
     return;
   }
 
