@@ -3768,10 +3768,24 @@ var qrcode = function() {
       '<button class="btn2">Start my mornings now<br><small style="font-weight:600;color:var(--ink-3)">keep looking for my evening cab</small></button>'+
       '<div class="note">Nothing is charged until a cab is full and confirmed.</div>'},
 
+   /* The honest middle state, and the one that was missing. A rider who has been put in
+      a pool that is not yet full used to have nowhere to be: the link either still said
+      "we are matching you" or jumped them to "full". Now they are told exactly where
+      they stand, and given the one thing that actually helps — somebody to invite. */
+   {tab:'6c Pool forming',step:'YOUR POOL',mascot:{id:'m-fill',size:72,mood:'think',
+     bubble:'You are in. Now we just need the rest of your cab.'},
+    about:{t:'Pooled, not yet full',p:'Shown only when the office has placed this rider in a pool and seats remain. The seat row and the count come from the sheet, never from a guess.'},
+    html:'<div class="fullhd"><span id="slot"></span><h2 class="hh">Your pool is forming</h2>'+
+      '<p class="lead" style="margin:0">You have a seat held on your route and timings. We are still finding riders for the rest of the cab. Nothing to pay yet.</p></div>'+
+      '<div class="status"><div class="seats"><div class="seat s-you">You</div></div></div>'+
+      '<button class="btn2 wa">Invite a colleague</button>'+
+      '<div class="note">Someone you invite who books the same route and timings goes straight into this cab, which fills it sooner. ' +
+      'This page updates by itself — you can close it and come back.</div>'},
+
    {tab:'7 Pool full',step:'YOUR POOL',mascot:{id:'m-full',size:110,mood:'excited'},
-    about:{t:'No bubble',p:'110px, arms up, the heading carries the news. Words here would only get in the way.'},
+    about:{t:'No bubble',p:'110px, arms up, the heading carries the news. Words here would only get in the way. Shown only when every seat in the pool is taken.'},
     html:'<div class="fullhd"><span id="slot"></span><h2 class="hh">Your pool is full!</h2>'+
-      '<p class="lead" style="margin:0">Enough riders on your route and times. Our team is confirming your cab. Nothing to pay yet.</p></div>'+
+      '<p class="lead" style="margin:0">Every seat on your route and times is taken. Our team is confirming your cab. Nothing to pay yet.</p></div>'+
       '<div class="status"><div class="seats"><div class="seat s-you">You</div><div class="seat s-fill">Booked</div><div class="seat s-fill">Booked</div><div class="seat s-fill">Booked</div></div></div><button class="btn" data-go="8 Confirmed" style="margin-top:14px">Continue to confirmed pool</button>'},
 
    {tab:'8 Confirmed',step:'YOUR POOL',mascot:{id:'m-conf',size:58,mood:'cool',bubble:'Booked. Pooled. Unbothered.'},
@@ -5900,6 +5914,8 @@ var qrcode = function() {
     EX.office = comp.name;
     EX.companyId = comp.id;
     EX.coQuery = comp.name;
+    EX.saved = false;
+    try{ exAutoSave(); }catch(e){}
 
     // Rule 1: Pickup location must be in active service area
     if (!isPickupServed()) {
@@ -5929,6 +5945,38 @@ var qrcode = function() {
     var ecnOk = !!(EX.ecn.trim().length >= 2 && /^[A-Za-z\s]+$/.test(EX.ecn));
     var ecOk = /^\d{10}$/.test(EX.ec);
     return compOk && ecnOk && ecOk;
+  }
+
+  /* These three fields used to reach the sheet only as a side effect of the rider
+     pressing a button that moved them forward. With that button gone — correctly, since
+     a rider cannot pool themselves — nothing would have written the company name or the
+     emergency contact at all, and the office would have been left without the number it
+     would need in an incident. They now save themselves the moment all three are valid.
+
+     Debounced, because the field handler re-renders on every keystroke; without the
+     delay a ten-digit phone number would post ten times. Re-saves when a value changes
+     after a save, so a correction is not lost either. */
+  var exSaveTimer = null, exSavedSig = '';
+  function exAutoSave(){
+    if(!exDone()) return;
+    var sig = [EX.office, EX.ecn, EX.ec].join('|');
+    if(sig === exSavedSig) return;              /* nothing changed since the last save */
+    clearTimeout(exSaveTimer);
+    exSaveTimer = setTimeout(function(){
+      exSavedSig = sig;
+      try{ savePending('filling'); }catch(e){}
+      try{
+        var r = sync('filling');
+        if(r && r.then) r.then(function(res){
+          /* Only claim it is saved once the sheet has actually said so. */
+          EX.saved = !!(res && res.ok);
+          if(!EX.saved) exSavedSig = '';        /* let a later keystroke retry */
+          try{ show(cur); }catch(e){}
+        });
+        else { EX.saved = true; }
+      }catch(e){ exSavedSig = ''; }
+      try{ payPoll(); }catch(e){}
+    }, 700);
   }
 
   function fill6Html() {
@@ -6015,11 +6063,24 @@ var qrcode = function() {
 
     // Bottom Status & Action
     if (ok) {
+      /* This button used to be data-go="7 Pool full" — "Confirm and view full pool".
+         Pressing it walked the rider straight onto the pool-full and cab-confirmed
+         screens. A rider cannot fill their own pool: pooling is the office's decision,
+         taken in the admin panel once enough people share a route and a time. All the
+         rider can do here is finish their own details and wait to be placed, so that is
+         all this button does now. The screens beyond are driven by riderStatus alone. */
+      /* No button here on purpose. There is nothing left for the rider to press: the
+         details are theirs and they have given them, and being placed in a pool is the
+         office's decision, not an action the rider can take. The three fields save
+         themselves as soon as they are all valid (see exAutoSave), so a rider who fills
+         them in and closes the page has still been recorded. */
       h += '<div class="okbar" style="margin-top:12px"><span class="dot">✓</span><div><b>All details verified</b>' +
-        '<span>Registered company and emergency contact saved. Ready to confirm.</span></div></div>' +
-        '<button class="btn" style="margin-top:10px" data-go="7 Pool full">Confirm and view full pool</button>';
+        '<span>' + (EX.saved ? 'Company and emergency contact saved. Your booking is with our team.'
+                             : 'Saving your booking…') + '</span></div></div>' +
+        '<div class="note" style="margin-top:10px">Your pool is built by our team once enough riders share your route and timings. ' +
+        'This page updates by itself the moment that happens — you can close it and come back to it any time.</div>';
     } else {
-      h += '<div class="note" style="margin-top:12px"><b>All 3 fields are required to confirm your pool.</b> Please pick your office from Google Maps, enter an emergency contact name and 10-digit mobile number.</div>' +
+      h += '<div class="note" style="margin-top:12px"><b>All 3 fields are required before we can place you in a pool.</b> Please pick your office from Google Maps, enter an emergency contact name and 10-digit mobile number.</div>' +
         '<button class="btn" disabled style="margin-top:10px;opacity:.45;cursor:not-allowed">Fill required details to proceed</button>';
     }
 
@@ -6356,6 +6417,8 @@ var qrcode = function() {
       EX.coError='';
       if(exact){ EX.office=exact.custom?typed:exact.name; EX.companyId=exact.id; }
       else { EX.office=''; EX.companyId=''; }
+      EX.saved=false;
+      try{ exAutoSave(); }catch(e){}
       show(cur);
       var inp=document.querySelector('[data-co-input]');
       if(inp){ inp.focus(); var len=inp.value.length; inp.setSelectionRange(len,len); }
@@ -6377,6 +6440,9 @@ var qrcode = function() {
       } else {
         EX[fld]=curVal;
       }
+      /* A changed value is not the saved value any more. */
+      EX.saved=false;
+      try{ exAutoSave(); }catch(e){}
       show(cur);
       var reinp=document.querySelector('[data-ex="'+fld+'"]');
       if(reinp){ reinp.focus(); var rlen=reinp.value.length; reinp.setSelectionRange(rlen,rlen); }
@@ -6416,8 +6482,21 @@ var qrcode = function() {
     }
     var t=e.target.closest('[data-i],[data-go],[data-ride],[data-unlock],[data-k],[data-seat],[data-cab],[data-way],[data-st],[data-choice],[data-rb],[data-rbt],[data-set]');
     if(!t)return;
+
     if(t.dataset.i!=null) return show(+t.dataset.i);
-    if(t.dataset.go) return show(byTab(t.dataset.go));
+    if(t.dataset.go){
+      /* These three screens are statements about what the office has done. Live, they
+         are reachable only through updateRiderFromStatus, which reads the sheet. Any
+         other route to them — a stray data-go, a leftover demo button — would be the
+         link telling a rider something nobody has decided. */
+      var OFFICE_OWNED = {'6c Pool forming':1,'7 Pool full':1,'8 Confirmed':1};
+      if(OFFICE_OWNED[t.dataset.go] && epOk()){
+        var allowed = riderStatusStage(window.RIDER_STATUS);
+        var map = {'6c Pool forming':'forming','7 Pool full':'full','8 Confirmed':'confirmed'};
+        if(map[t.dataset.go] !== allowed) return;
+      }
+      return show(byTab(t.dataset.go));
+    }
     if(t.dataset.ride){
       var rMode = t.dataset.ride;
       rideState = rMode;
@@ -6568,14 +6647,68 @@ function restorePending(){
 }
 /* asks the sheet, every few seconds, whether the office has approved this rider's payment, and fetches live allotment, driver and seat details */
 var RIDER_STATUS = null;
+/* ===================================================================
+   WHAT THE RIDER IS ALLOWED TO BE TOLD
+
+   There are exactly four things that can be true of a rider after they book,
+   and only the office can move them from one to the next:
+
+     1. booked        we have their details; nobody has pooled them yet
+     2. forming       the office has put them in a pool that is not yet full
+     3. full          every seat in that pool is taken; the office is confirming
+     4. confirmed     the office has handed the pool over and a real cab exists
+
+   The rider link used to let the rider jump to 3 and 4 by pressing a button, and
+   drew a full cab underneath. Those two screens are now reachable ONLY from this
+   function, from what the sheet says. riderStatusStage reads the backend reply and
+   nothing else — no local flags, no timers, no button presses.
+   =================================================================== */
+function riderStatusStage(j){
+  if(!j || !j.ok) return 'booked';
+  var cabs  = Array.isArray(j.cabs)  ? j.cabs  : [];
+  var pools = Array.isArray(j.pools) ? j.pools : [];
+  /* A cab record exists: the office has confirmed it. This is the only thing that
+     may show "your cab is confirmed". */
+  if(cabs.some(function(c){ return String(c.cabStatus||'').toLowerCase()!=='dismissed'; })) return 'confirmed';
+  if(pools.some(function(p){ return p.handed; })) return 'confirmed';
+  /* Every seat taken, office still confirming. The only thing that may say "full". */
+  if(pools.some(function(p){ return p.full; })) return 'full';
+  /* Pooled, but seats still to fill. */
+  if(pools.length) return 'forming';
+  /* Booked, not yet pooled. */
+  return 'booked';
+}
+/* The pool the rider is in that is furthest along, for drawing seat counts. */
+function riderPool(j){
+  var pools=(j && Array.isArray(j.pools))?j.pools:[];
+  if(!pools.length) return null;
+  for(var i=0;i<pools.length;i++) if(pools[i].full) return pools[i];
+  return pools[0];
+}
+
 function updateRiderFromStatus(j){
   if(!j || !j.ok) return;
   window.RIDER_STATUS = j;
   RIDER_STATUS = j;
   var pStatus = (j.pay && typeof j.pay === 'object') ? j.pay.status : j.pay;
   var tabNow = (typeof SCREENS !== 'undefined' && SCREENS[cur]) ? SCREENS[cur].tab : '';
-  if((tabNow === '6 Filling up' || tabNow === '6b One leg stuck') && j.cabs && j.cabs.length && pStatus !== 'verified'){
-    show(byTab('7 Pool full'));
+  var stage = riderStatusStage(j);
+
+  /* Screens the rider is waiting on. While they sit on one of these, the office's
+     decision is what moves them, and it can move them backwards too — a pool the
+     office breaks up must take the rider back to "still looking", not strand them
+     on a cab-confirmed screen for a cab that no longer exists. */
+  var WAITING = ['6 Filling up','6b One leg stuck','6c Pool forming','7 Pool full','8 Confirmed'];
+  if(WAITING.indexOf(tabNow) >= 0 && pStatus !== 'verified'){
+    var want = stage==='confirmed' ? '8 Confirmed'
+             : stage==='full'      ? '7 Pool full'
+             : stage==='forming'   ? '6c Pool forming'
+             : tabNow;                       /* 'booked': leave them where they are */
+    if(want !== tabNow){ show(byTab(want)); return; }
+    /* Same screen, but the counts may have moved. */
+    if(tabNow==='6c Pool forming' || tabNow==='7 Pool full' || tabNow==='8 Confirmed'){
+      try{ poolSeatsFix(); }catch(e){}
+    }
     return;
   }
   if(pStatus === 'verified'){
@@ -6900,12 +7033,26 @@ function exBlock(){
 
 /* per screen additions, run after every show() */
 
-/* The rider's own live cab for a given leg, from the last riderStatus reply. */
+/* Where the seat counts for a leg come from. A confirmed cab is the better source
+   because it is the final record; before handover the pool is all there is. Returns
+   null when the backend has told us nothing, and the seat row then claims nothing. */
 function liveCabForLeg(leg){
-  var cs = (window.RIDER_STATUS && Array.isArray(window.RIDER_STATUS.cabs)) ? window.RIDER_STATUS.cabs : [];
-  if(!cs.length) return null;
-  if(leg){ for(var i=0;i<cs.length;i++) if(String(cs[i].leg)===String(leg)) return cs[i]; }
-  return cs[0];
+  var S  = window.RIDER_STATUS || null;
+  if(!S) return null;
+  var cs = Array.isArray(S.cabs)  ? S.cabs  : [];
+  var ps = Array.isArray(S.pools) ? S.pools : [];
+  var pickLeg=function(arr){
+    if(!arr.length) return null;
+    if(leg){ for(var i=0;i<arr.length;i++) if(String(arr[i].leg)===String(leg)) return arr[i]; }
+    return arr[0];
+  };
+  var cab=pickLeg(cs.filter(function(c){ return String(c.cabStatus||'').toLowerCase()!=='dismissed'; }));
+  if(cab) return cab;
+  var pool=pickLeg(ps);
+  if(!pool) return null;
+  /* Present a pool in the same shape as a cab, so the seat row has one thing to read. */
+  return { leg:pool.leg, time:pool.time, seatsTotal:pool.seater,
+           seatsTaken:pool.seatsTaken, seatsPaid:0, fromPool:true, poolStatus:pool.status };
 }
 
 /* Draw the seat row.
@@ -6978,6 +7125,21 @@ post['6 Filling up']=function(){
   // Auto-advance removed so user has time to review and enter emergency contact details
   // Screen advances only when user explicitly clicks Continue
   // Ask the backend from here on, so the rider is told the moment the office puts them in a cab.
+  try{ payPoll(); }catch(e){}
+};
+post['6c Pool forming']=function(){
+  poolSeatsFix();
+  /* Say plainly how many seats are left, from the sheet. */
+  var p = riderPool(window.RIDER_STATUS);
+  if(p && Number(p.seater)>0){
+    var left = Math.max(0, Number(p.seater) - Number(p.seatsTaken||0));
+    var lead = document.querySelector('#screen .fullhd .lead');
+    if(lead && left>0){
+      lead.textContent = 'You have a seat held on your route and timings. ' +
+        (left===1 ? 'One more rider and this cab runs.' : left+' more riders and this cab runs.') +
+        ' Nothing to pay yet.';
+    }
+  }
   try{ payPoll(); }catch(e){}
 };
 post['7 Pool full']=function(){
