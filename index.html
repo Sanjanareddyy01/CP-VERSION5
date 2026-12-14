@@ -1234,8 +1234,29 @@ body{background:#E9EDF1}
 <script>
 /* ===== CONNECT TO YOUR SHEET: paste your Apps Script web app address between the quotes (it ends in /exec) =====
    Leave it empty (or set via localStorage.getItem('cp_endpoint')) and the page works in local preview mode. */
+/* ===== THE BACKEND ADDRESS: the one place the rider link is wired to the sheet =====
+   This used to be read ONLY from localStorage, which is empty for every rider opening
+   their link for the first time. epOk() was therefore false for real riders, the page
+   never contacted the backend at all, and it fell through to the scripted walkthrough —
+   which is why a rider with nobody else in their pool was shown two seats marked
+   "Booked" and told their cab was confirmed. The address has to ship with the page.
+
+   It is the SAME /exec address the admin panel uses: one backend, both panels, so the
+   rider link and the office are always looking at the same data.
+
+   This is safe to ship in a public page. Everything the rider link calls is a public
+   endpoint that needs no secret: waitCount, payStatus, riderStatus (which additionally
+   requires the rider's own ref AND their matching phone number) and rideEvent. The
+   office's secret word is never sent from here and must never be added to this file —
+   it lives in the script's own properties and only the admin panel holds it. The test
+   suite scans this file for that secret by name, so do not write its name here either.
+
+   To repoint this at a different deployment, change DEFAULT_ENDPOINT below. A value in
+   localStorage still wins, so a test build can be aimed elsewhere without editing code. */
+window.CP_DEFAULT_ENDPOINT = 'https://script.google.com/macros/s/AKfycbzYdbIFzTTVu7IT3jl9UYRpuDiyr_D6UqfEbokkUl_w4TAOYqwwst3muLK1Z9yKLeu_/exec';
 window.CP_ENDPOINT = window.CP_ENDPOINT || (function() {
-  try { return localStorage.getItem('cp_endpoint') || ''; } catch(e) { return ''; }
+  try { return localStorage.getItem('cp_endpoint') || window.CP_DEFAULT_ENDPOINT || ''; }
+  catch(e) { return window.CP_DEFAULT_ENDPOINT || ''; }
 })();
 
 /* ===== SUPPORT HELPLINE: the one place this number is set =====
@@ -3878,7 +3899,51 @@ var qrcode = function() {
   function payAmt(){return '\u20B9'+weekTotal().toLocaleString('en-IN');}
   function payWhen(){var st=bookedSets(),n=totalRides();return (st.length?st.map(function(x){return x.time;}).join(' + '):'Your timings')+', '+(n||5)+(n===1?' ride':' rides');}
   function mySeatName(){return SEATNM[(tripWay==='out'?seatPickPM:seatPick)||defSeat()];}
-  function upiLink(){return 'upi://pay?pa=commutepro@okaxis&pn=CommutePro&am='+weekTotal()+'&cu=INR&tn='+encodeURIComponent(REF.id);}
+  /* ===== WHERE RIDERS' MONEY GOES: the one place the payment account is set =====
+     These values are read from the company's own UPI merchant QR. The UPI id used to be
+     written inline in four places, and two of them disagreed — the payment screens said
+     commutepro@okaxis while the UTR screen said commutepro@okhdfc, so a rider could be
+     told to pay an account the office was not watching. It is defined once here now.
+
+     To change the payment account, decode the new QR and replace the fields below.
+     Nothing else in this file should ever carry a UPI id. */
+  var UPI = {
+    vpa:   'commutepro@idfcbank',
+    payee: 'COMMUTEPRO PRIVATE LIMITED',
+    /* Merchant fields carried over verbatim from the company's QR. A payment app uses
+       these to show the registered business name rather than a bare id, which is what
+       makes the screen look legitimate to the rider. */
+    merchant: { ver:'01', mode:'01', orgid:'180071', mc:'4111',
+                mid:'MID10296543681', mtid:'TID10296543681A', qrMedium:'04' },
+    /* The company's QR is static: it names the business but carries no amount. We append
+       the week's amount and the rider's reference so the rider does not type the figure
+       themselves — a wrong amount is the single most common cause of a payment the office
+       cannot match. If the bank ever objects to the added fields, set this to false and
+       the QR is emitted exactly as printed, with the rider entering the amount by hand. */
+    addAmount: true
+  };
+  function upiBase(){
+    var m=UPI.merchant, p=[];
+    if(m.ver)      p.push('ver='+m.ver);
+    if(m.mode)     p.push('mode='+m.mode);
+    if(m.orgid)    p.push('orgid='+m.orgid);
+    p.push('pa='+encodeURIComponent(UPI.vpa));
+    p.push('pn='+encodeURIComponent(UPI.payee));
+    if(m.mc)       p.push('mc='+m.mc);
+    if(m.mid)      p.push('mid='+m.mid);
+    if(m.mtid)     p.push('mtid='+m.mtid);
+    if(m.qrMedium) p.push('qrMedium='+m.qrMedium);
+    return 'upi://pay?'+p.join('&');
+  }
+  function upiLink(){
+    var u=upiBase();
+    if(!UPI.addAmount) return u;
+    var amt=Number(weekTotal())||0;
+    /* Never send an amount of zero: a payment app shows it as a ₹0 request and the rider
+       cannot continue. With no amount worked out yet, hand over the plain merchant QR. */
+    if(amt<=0) return u;
+    return u+'&am='+amt+'&cu=INR&tn='+encodeURIComponent(REF.id||'CommutePro');
+  }
   function qrSvg(t){
     try{var q=qrcode(0,'M');q.addData(t);q.make();
       return q.createSvgTag({cellSize:4,margin:0}).replace(/ width="[^"]*"/,'').replace(/ height="[^"]*"/,'');
@@ -3917,7 +3982,7 @@ var qrcode = function() {
   function upiPhoneHtml(){
     return pfGuide('Tap once. I fill in the amount for you.')+
       pfMoney('a','Your app opens with all of this ready')+
-      '<div class="pf-box">'+pfCp('UPI id','commutepro@okaxis')+pfCp('Reference',esc(REF.id))+'</div>'+
+      '<div class="pf-box">'+pfCp('UPI id',UPI.vpa)+pfCp('Reference',esc(REF.id))+'</div>'+
       '<div class="pf-appbar"><div><b>&#9889;</b>GPay</div><div><b>&#9742;</b>PhonePe</div><div><b>&#8377;</b>Paytm</div><div><b>&#127974;</b>Bank</div></div>'+
       '<div class="pf-foot"><button class="btn red" data-payflow="upiapp">Open my UPI app</button>'+
       '<button class="btn2" data-payflow="utr">I have paid, enter my UTR</button>'+
@@ -3936,7 +4001,7 @@ var qrcode = function() {
       '</div><div class="pf-lapcol"><div class="pf-qr"><b>Scan with any UPI app</b>'+
       '<div class="code">'+qrSvg(upiLink())+'</div>'+
       '<p>GPay, PhonePe, Paytm or your bank app. The amount and the reference are already in the code &mdash; you only confirm.</p>'+
-      '<div class="or">OR</div><div style="width:100%">'+pfCp('UPI id','commutepro@okaxis')+pfCp('Reference',esc(REF.id))+'</div></div>'+
+      '<div class="or">OR</div><div style="width:100%">'+pfCp('UPI id',UPI.vpa)+pfCp('Reference',esc(REF.id))+'</div></div>'+
       '<div class="pf-foot"><button class="btn2" data-payflow="utr">I have paid, enter my UTR</button>'+
       '<div class="note">Paying from a bank account instead? Account 5021 4478 9930, IFSC UTIB0001234, remarks '+esc(REF.id)+'.</div></div>'+
       '</div></div>';
@@ -4054,21 +4119,29 @@ var qrcode = function() {
     "hitec_financial_corridor":{label:"HITEC City / Mindspace / Raidurg / Financial District IT Corridor",source:"Continuous IT corridor boundary bridging Wards 105, 107 & 95",bbox:[17.400,78.330,17.460,78.420],rings:[[[17.400,78.330],[17.460,78.330],[17.460,78.420],[17.400,78.420],[17.400,78.330]]]}
   };
 
+  /* Coordinates below are the owner's surveyed set and are authoritative. They must stay
+     equal to PLACE in admin.html and to Lat/Lng in the Zones tab, or the rider link and
+     the admin panel will disagree about who is in area — which is exactly the failure
+     that put every registration on the waitlist.
+     Boduppal is its own area here. It used to be only an alias of Peerzadiguda, so a
+     Boduppal pin was snapped to the Peerzadiguda centre 1.6 km away and priced and
+     pooled as Peerzadiguda. */
   var SERVED_PICKUP = [
-    { name:'Uppal', alias:['uppal','uppal ring road','uppal x roads','uppal depot','uppal metro','chilkanagar','habsiguda','nacharam'], lat:17.4058, lng:78.5591, boundaries:['ghmc_w7','ghmc_w10'] },
-    { name:'Medipally', alias:['medipally','medipally police station','canara nagar','medipalli','chengicherla','narapally'], lat:17.4330, lng:78.6180, boundaries:['medipally_zone'] },
-    { name:'Peerzadiguda', alias:['peerzadiguda','perzadiguda','peerzadiguda kaman','parzadiguda','boduppal','boduppal kaman','boduppal cross road'], lat:17.4250, lng:78.6020, boundaries:['peerzadiguda_zone'] },
-    { name:'Pocharam', alias:['pocharam','pocharam sez','infosys pocharam','singapore township','sanskruti township'], lat:17.4720, lng:78.6750, boundaries:['pocharam_zone'] },
-    { name:'Ghatkesar', alias:['ghatkesar','gatkesar','ghatkesar railway station','ghatkesar orr'], lat:17.4468, lng:78.6834, boundaries:['ghatkesar_zone'] }
+    { name:'Uppal', alias:['uppal','uppal ring road','uppal x roads','uppal depot','uppal metro','chilkanagar','habsiguda','nacharam'], lat:17.402509, lng:78.561256, boundaries:['ghmc_w7','ghmc_w10'] },
+    { name:'Medipally', alias:['medipally','medipally police station','canara nagar','medipalli','chengicherla','narapally'], lat:17.405000, lng:78.605000, boundaries:['medipally_zone'] },
+    { name:'Peerzadiguda', alias:['peerzadiguda','perzadiguda','peerzadiguda kaman','parzadiguda'], lat:17.397400, lng:78.578300, boundaries:['peerzadiguda_zone'] },
+    { name:'Boduppal', alias:['boduppal','boduppal kaman','boduppal cross road','boduppal x roads'], lat:17.402890, lng:78.582900, boundaries:['peerzadiguda_zone'] },
+    { name:'Pocharam', alias:['pocharam','pocharam sez','infosys pocharam','singapore township','sanskruti township'], lat:17.436610, lng:78.642220, boundaries:['pocharam_zone'] },
+    { name:'Ghatkesar', alias:['ghatkesar','gatkesar','ghatkesar railway station','ghatkesar orr'], lat:17.449400, lng:78.685300, boundaries:['ghatkesar_zone'] }
   ];
 
   var SERVED_DROP = [
-    { name:'Hitech City', alias:['hitech city','hitex','cyber towers','shilparamam','hitec city','mindspace','raidurg','knowledge city'], lat:17.4486, lng:78.3908, boundaries:['ghmc_w107','hitec_financial_corridor'] },
-    { name:'Madhapur', alias:['madhapur','raheja mindspace','mindspace','madhapur police station','inorbit mall','durgam cheruvu','deloitte','qualcomm'], lat:17.4483, lng:78.3915, boundaries:['ghmc_w107','hitec_financial_corridor'] },
-    { name:'Jubilee Hills', alias:['jubilee hills','checkpost','road no 36','road no 45','kbr park'], lat:17.4319, lng:78.4074, boundaries:['ghmc_w95','hitec_financial_corridor'] },
-    { name:'Gachibowli', alias:['gachibowli','gachibowli flyover','dlf cyber city','dlf','iiit junction','microsoft','accenture','biodiversity'], lat:17.4401, lng:78.3489, boundaries:['ghmc_w105','hitec_financial_corridor'] },
-    { name:'Nanakramguda', alias:['nanakramguda','waverock','nanakramguda circle','google','apple'], lat:17.4180, lng:78.3510, boundaries:['ghmc_w105','hitec_financial_corridor'] },
-    { name:'Financial District', alias:['financial district','financialdistrict','isb','q city','capgemini','wipro circle','amazon'], lat:17.4156, lng:78.3414, boundaries:['ghmc_w105','hitec_financial_corridor'] }
+    { name:'Hitech City', alias:['hitech city','hitex','cyber towers','shilparamam','hitec city','mindspace','raidurg','knowledge city'], lat:17.450484, lng:78.379757, boundaries:['ghmc_w107','hitec_financial_corridor'] },
+    { name:'Madhapur', alias:['madhapur','raheja mindspace','mindspace','madhapur police station','inorbit mall','durgam cheruvu','deloitte','qualcomm'], lat:17.440556, lng:78.391111, boundaries:['ghmc_w107','hitec_financial_corridor'] },
+    { name:'Jubilee Hills', alias:['jubilee hills','checkpost','road no 36','road no 45','kbr park'], lat:17.431900, lng:78.407400, boundaries:['ghmc_w95','hitec_financial_corridor'] },
+    { name:'Gachibowli', alias:['gachibowli','gachibowli flyover','dlf cyber city','dlf','iiit junction','microsoft','accenture','biodiversity'], lat:17.437200, lng:78.344400, boundaries:['ghmc_w105','hitec_financial_corridor'] },
+    { name:'Nanakramguda', alias:['nanakramguda','waverock','nanakramguda circle','google','apple'], lat:17.413876, lng:78.344397, boundaries:['ghmc_w105','hitec_financial_corridor'] },
+    { name:'Financial District', alias:['financial district','financialdistrict','isb','q city','capgemini','wipro circle','amazon'], lat:17.419967, lng:78.328691, boundaries:['ghmc_w105','hitec_financial_corridor'] }
   ];
 
   function inRing(lat,lng,ring){
@@ -4092,8 +4165,15 @@ var qrcode = function() {
   function areasAt(which,lat,lng){
     if(!validLatLng(lat,lng)) return [];
     if(which==='home'){
-      // Verified full geographical coverage of the 5 distinct pickup areas:
-      // Uppal (GHMC Wards 7 & 10), Medipally (Medipally Zone), Peerzadiguda (Peerzadiguda Zone), Pocharam (Pocharam Zone), Ghatkesar (Ghatkesar Zone)
+      // Pickup areas are looked up BY NAME, never by position in SERVED_PICKUP.
+      // They used to be SERVED_PICKUP[0]..[4]; adding Boduppal to that array silently
+      // turned every index after it into the wrong area, and a rider in Pocharam would
+      // have been told they were in Boduppal. A named lookup cannot drift like that.
+      var P = function(n){
+        for(var i=0;i<SERVED_PICKUP.length;i++) if(SERVED_PICKUP[i].name===n) return SERVED_PICKUP[i];
+        return null;
+      };
+      var pick = function(n){ var a=P(n); return a?[a]:[]; };
       var inW7 = inBoundary(lat,lng,'ghmc_w7');
       var inW10 = inBoundary(lat,lng,'ghmc_w10');
       var inMed = inBoundary(lat,lng,'medipally_mandal');
@@ -4104,30 +4184,41 @@ var qrcode = function() {
       var inGhatZone = inBoundary(lat,lng,'ghatkesar_zone');
 
       if(inW7 || inW10){
-        return [SERVED_PICKUP[0]]; // Uppal
+        return pick('Uppal');
       }
       if(inPeerZone){
-        return [SERVED_PICKUP[2]]; // Peerzadiguda
+        /* Boduppal sits inside the Peerzadiguda boundary but is its own area with its
+           own centre, so decide between them by whichever centre is nearer. */
+        var pz=P('Peerzadiguda'), bz=P('Boduppal');
+        if(pz && bz){
+          var dP=Math.hypot(lat-pz.lat, lng-pz.lng), dB=Math.hypot(lat-bz.lat, lng-bz.lng);
+          return [dB < dP ? bz : pz];
+        }
+        return pick('Peerzadiguda');
       }
       if(inMedZone){
-        return [SERVED_PICKUP[1]]; // Medipally
+        return pick('Medipally');
       }
       if(inPochZone){
-        return [SERVED_PICKUP[3]]; // Pocharam
+        return pick('Pocharam');
       }
       if(inGhatZone){
-        return [SERVED_PICKUP[4]]; // Ghatkesar
+        return pick('Ghatkesar');
       }
       // Boundary seam fallbacks
       if(inBoundary(lat,lng,'medipally_mandal')){
-        var dMed = Math.hypot(lat - 17.4330, lng - 78.6180);
-        var dPeer = Math.hypot(lat - 17.4250, lng - 78.6020);
-        return [dPeer < dMed ? SERVED_PICKUP[2] : SERVED_PICKUP[1]];
+        /* Distances measured against the areas' own centres, so moving a centre can
+           never leave a hard-coded pair behind. */
+        var mA=P('Medipally'), pA=P('Peerzadiguda'), bA=P('Boduppal');
+        var cand=[mA,pA,bA].filter(Boolean);
+        if(!cand.length) return [];
+        return [cand.reduce(function(best,a){
+          return Math.hypot(lat-a.lat,lng-a.lng) < Math.hypot(lat-best.lat,lng-best.lng) ? a : best; })];
       }
       if(inBoundary(lat,lng,'ghatkesar_mandal')){
-        var dPoch = Math.hypot(lat - 17.4720, lng - 78.6750);
-        var dGhat = Math.hypot(lat - 17.4468, lng - 78.6834);
-        return [dPoch < dGhat ? SERVED_PICKUP[3] : SERVED_PICKUP[4]];
+        var gA=P('Ghatkesar'), poA=P('Pocharam');
+        if(!gA || !poA) return gA?[gA]:(poA?[poA]:[]);
+        return [Math.hypot(lat-poA.lat,lng-poA.lng) < Math.hypot(lat-gA.lat,lng-gA.lng) ? poA : gA];
       }
       // Outside supported pickup boundaries
       return [];
@@ -4161,19 +4252,20 @@ var qrcode = function() {
 
   var FALLBACK = {
     home: [
-      ['Uppal', 17.4058, 78.5591],
-      ['Medipally', 17.4330, 78.6180],
-      ['Peerzadiguda', 17.4250, 78.6020],
-      ['Pocharam', 17.4720, 78.6750],
-      ['Ghatkesar', 17.4468, 78.6834]
+      ['Uppal', 17.402509, 78.561256],
+      ['Peerzadiguda', 17.397400, 78.578300],
+      ['Boduppal', 17.402890, 78.582900],
+      ['Medipally', 17.405000, 78.605000],
+      ['Pocharam', 17.436610, 78.642220],
+      ['Ghatkesar', 17.449400, 78.685300]
     ],
     office: [
-      ['Hitech City (Cyber Towers / MMTS)', 17.4486, 78.3908],
-      ['Madhapur (Raheja Mindspace / Inorbit)', 17.4483, 78.3915],
-      ['Jubilee Hills (Checkpost / Road No 36)', 17.4319, 78.4074],
-      ['Gachibowli (Flyover / DLF Cyber City)', 17.4401, 78.3489],
-      ['Nanakramguda (WaveRock / Circle)', 17.4180, 78.3510],
-      ['Financial District (ISB / Q-City)', 17.4156, 78.3414]
+      ['Hitech City (Cyber Towers / MMTS)', 17.450484, 78.379757],
+      ['Madhapur (Raheja Mindspace / Inorbit)', 17.440556, 78.391111],
+      ['Jubilee Hills (Checkpost / Road No 36)', 17.431900, 78.407400],
+      ['Gachibowli (Flyover / DLF Cyber City)', 17.437200, 78.344400],
+      ['Nanakramguda (WaveRock / Circle)', 17.413876, 78.344397],
+      ['Financial District (ISB / Q-City)', 17.419967, 78.328691]
     ]
   };
 
@@ -5677,7 +5769,7 @@ var qrcode = function() {
             '<small style="color:var(--ink-3)">'+dayLine('in')+' in, '+dayLine('out')+' out</small></div>'+
             '<span>\u20B9'+rbTotal().toLocaleString('en-IN')+'</span></div>'+
           '<div class="row totrow"><div><b>To pay now</b></div><span class="tot">\u20B9'+rbTotal().toLocaleString('en-IN')+'</span></div></div>'+
-        '<div class="note">UPI to commutepro@okhdfc. After you pay, put the last 4 or 6 digits of your UTR here and we match it against the bank.</div>'+
+        '<div class="note">UPI to '+UPI.vpa+'. After you pay, put the last 4 or 6 digits of your UTR here and we match it against the bank.</div>'+
         '<p class="fl">UTR last 4 or 6 digits</p><input class="tx" data-rb-utr inputmode="numeric" maxlength="6" pattern="(\\d{4}|\\d{6})" placeholder="Last 4 or 6 digits of UTR" value="'+esc(PAY.utr)+'">'+
         '<button class="btn" data-rb="check">I have paid</button>'+
         (whole
@@ -6808,10 +6900,73 @@ function exBlock(){
 
 /* per screen additions, run after every show() */
 
-function poolSeatsFix(){
-  var n=seater,h='<div class="seat s-you">You</div>'+new Array(n).join('<div class="seat s-fill">Booked</div>');
-  [].forEach.call(document.querySelectorAll('#screen .status .seats'),function(e){e.innerHTML=h;});
+/* The rider's own live cab for a given leg, from the last riderStatus reply. */
+function liveCabForLeg(leg){
+  var cs = (window.RIDER_STATUS && Array.isArray(window.RIDER_STATUS.cabs)) ? window.RIDER_STATUS.cabs : [];
+  if(!cs.length) return null;
+  if(leg){ for(var i=0;i<cs.length;i++) if(String(cs[i].leg)===String(leg)) return cs[i]; }
+  return cs[0];
+}
+
+/* Draw the seat row.
+
+   This used to be one hard-coded string: "You" followed by seater-1 seats all marked
+   "Booked", painted on every pool screen regardless of who was actually in the cab. A
+   rider sitting alone in a brand new pool was shown a full cab and told to pay for it.
+   That is the worst class of bug in this product: it is not a crash, it reads as normal,
+   and it is a false statement to a paying customer.
+
+   The rule now: a seat is only ever called "Booked" when the backend has told us
+   somebody is in it. When we are live but do not know the count, the other seats read
+   "Open", which is the honest default — the rider can see their own seat is held and
+   that the rest are not claimed. The scripted walkthrough (no backend configured) keeps
+   its illustrative full cab, because there it is a demonstration and nobody is paying. */
+function poolSeatsFix(leg){
+  var n = Number(seater) || 4;
+  /* A rider with both legs booked has two cabs. Read which leg this screen is showing
+     from its own heading ("Login · 9:00 AM") rather than always taking the first cab,
+     so the evening seat row is never drawn from the morning cab. */
+  if(!leg){
+    var sc=document.getElementById('screen');
+    var txt=sc?(sc.textContent||''):'';
+    if(/\bLogout\b/i.test(txt))      leg='logout';
+    else if(/\bLogin\b/i.test(txt))  leg='login';
+  }
+  var cab = liveCabForLeg(leg);
+  var html;
+
+  if(cab && Number(cab.seatsTotal) > 0){
+    /* Real occupancy from the sheet. */
+    var total = Number(cab.seatsTotal);
+    var taken = Math.max(1, Math.min(total, Number(cab.seatsTaken) || 1));
+    html = '<div class="seat s-you">You</div>';
+    for(var i=1;i<taken;i++)      html += '<div class="seat s-fill">Booked</div>';
+    for(var k=taken;k<total;k++)  html += '<div class="seat s-open">Open</div>';
+  } else if(epOk()){
+    /* Live, but no seat counts came back — never guess somebody into a seat. */
+    html = '<div class="seat s-you">You</div>';
+    for(var j=1;j<n;j++) html += '<div class="seat s-open">Open</div>';
+  } else {
+    /* No backend configured at all: the demo walkthrough. */
+    html = '<div class="seat s-you">You</div>' + new Array(n).join('<div class="seat s-fill">Booked</div>');
+  }
+
+  [].forEach.call(document.querySelectorAll('#screen .status .seats'),function(e){e.innerHTML=html;});
   [].forEach.call(document.querySelectorAll('#screen .tag'),function(t){t.textContent=t.textContent.replace(/\b[346] seater/,n+' seater');});
+
+  /* Keep the words above the seats true as well. "Your cab is confirmed" is only true
+     once every seat is taken; until then say plainly how many are still to fill. */
+  if(cab && Number(cab.seatsTotal) > 0){
+    var tot=Number(cab.seatsTotal), tak=Math.max(1,Math.min(tot,Number(cab.seatsTaken)||1)), left=tot-tak;
+    [].forEach.call(document.querySelectorAll('#screen .ok b, #screen .okbox b'),function(b){
+      if(/cab is confirmed/i.test(b.textContent) && left>0){
+        b.textContent = b.textContent.replace(/is confirmed/i,'is filling up');
+        var sp=b.parentNode && b.parentNode.querySelector('span');
+        if(sp) sp.textContent = left===1 ? 'One more seat to fill before it runs.'
+                                         : left+' more seats to fill before it runs.';
+      }
+    });
+  }
 }
 var post={};
 post['1 Details']=function(){var b=document.querySelector('#screen .btn');if(b)b.insertAdjacentHTML('beforebegin','<p class="fl">Friend’s referral ID (optional)</p><input class="tx" data-friend placeholder="e.g. ANAN5521" value="'+esc(REF.friend)+'" autocomplete="off">');};
@@ -6825,7 +6980,14 @@ post['6 Filling up']=function(){
   // Ask the backend from here on, so the rider is told the moment the office puts them in a cab.
   try{ payPoll(); }catch(e){}
 };
-post['7 Pool full']=function(){poolSeatsFix();if(RUN)flowT=setTimeout(function(){show(byTab('8 Confirmed'));},2500);};
+post['7 Pool full']=function(){
+  poolSeatsFix();
+  /* The 2.5s hop to "Confirmed" is the walkthrough's pacing, not a real event. RUN is
+     also set during a live registration, so a real rider was being marched from "pool
+     full" to "cab confirmed" on a timer, whatever the sheet said. Live, the move to
+     Confirmed is driven by riderStatus in updateRiderFromStatus, as it should be. */
+  if(RUN && !epOk()) flowT=setTimeout(function(){show(byTab('8 Confirmed'));},2500);
+};
 post['8 Confirmed']=function(){
   poolSeatsFix();
   sync('confirmed');
