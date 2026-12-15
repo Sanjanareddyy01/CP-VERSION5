@@ -216,12 +216,56 @@ function riderStatus_(p) {
     var dismissed = String(c['Status']).toLowerCase() === 'dismissed';
     var h = seat.timerStart ? (Date.now() - Date.parse(seat.timerStart)) / 3600000 : null;
     var al = dismissed ? null : sched.filter(function (s) { return String(s['CabID']) === String(c['CabID']); })[0];
+    /* How many seats this cab actually holds and how many are actually taken. The rider
+       link needs these to draw the seat row honestly: without them it had nothing to go
+       on and painted every other seat as "Booked", telling a rider their cab was full
+       when nobody else was in it. Counts only — never another rider's name or number. */
+    var seatsTotal = Number(c['Seater']) || arr.length || 0;
+    var seatsTaken = arr.filter(function (x) { return x && x.cus; }).length;
+    var seatsPaid  = arr.filter(function (x) { return x && String(x.st || '').toLowerCase() === 'verified'; }).length;
+
     cabs.push({ cabId: c['CabID'], leg: c['Leg'], time: c['Time'], route: c['Route'], cabStatus: c['Status'], seat: seat.seat || '', payment: seat.st || '',
+      seatsTotal: seatsTotal, seatsTaken: seatsTaken, seatsPaid: seatsPaid,
       timerStart: seat.timerStart || '', hoursLeft: h === null || isNaN(h) ? null : Math.max(0, Math.round((24 - h) * 10) / 10),
       allotment: al ? { driverName: al['DriverName'], driverPhone: al['DriverPhone'], plate: al['VehiclePlate'], cabType: al['CabType'],
         otpMorning: al['OTPMorning'], otpEvening: al['OTPEvening'], startDate: al['StartDate'], endDate: al['EndDate'] } : null });
   });
-  return { ok: true, ref: ref, status: String(lead['Status']), pay: payStatus_(ref), cabs: cabs };
+  /* Which pool, if any, the office has put this rider in, and how full it is.
+     Without this the rider link had no way to tell "nobody has pooled you yet" from
+     "your pool is full", so it let the rider decide — and a rider who pressed a button
+     was shown a full pool and a confirmed cab that did not exist. Pooling is the
+     office's decision, and this is how the link is told what that decision was.
+     Counts and status only; never another rider's name, number or reference. */
+  var pools = [];
+  rows_('Pools').forEach(function (pr) {
+    var j; try { j = JSON.parse(String(pr['Riders'] || '{}')); } catch (e) { return; }
+    var members = j.members || (Array.isArray(j) ? j : []);
+    var mine = members.filter(function (m) { return m && String(m.ref) === ref; })[0];
+    if (!mine) return;
+    var seater = Number(pr['Seater']) || 0;
+    var taken = members.filter(function (m) { return m && m.ref; }).length;
+    var seatsUsed = {};
+    members.forEach(function (m) { if (m && m.seat) seatsUsed[m.seat] = true; });
+    var status = String(pr['Status'] || '').toLowerCase();
+    pools.push({
+      poolId: String(pr['Pool ID'] || ''),
+      leg: String(j.leg || ''),
+      time: String(pr['Login time'] || j.time || ''),
+      seater: seater,
+      seatsTaken: Object.keys(seatsUsed).length || taken,
+      riders: taken,
+      mySeat: mine.seat || '',
+      myDays: mine.days || [],
+      status: status,
+      /* "full" is a statement about seats, and it is the ONLY thing that may put the
+         words "your pool is full" in front of a rider. */
+      full: seater > 0 && Object.keys(seatsUsed).length >= seater,
+      /* The office has handed this pool over to a real cab. */
+      handed: status === 'handed'
+    });
+  });
+
+  return { ok: true, ref: ref, status: String(lead['Status']), pay: payStatus_(ref), cabs: cabs, pools: pools };
 }
 
 /** Admin: does the hourly expiry trigger exist on THIS project? (run it on staging to verify) */

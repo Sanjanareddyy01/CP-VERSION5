@@ -131,15 +131,53 @@ assert.strictEqual(typeof indexWindow.payPoll, 'function', 'payPoll must be defi
 assert.strictEqual(typeof indexWindow.pollRiderStatus, 'function', 'pollRiderStatus must be defined');
 assert.strictEqual(typeof indexWindow.updateRiderFromStatus, 'function', 'updateRiderFromStatus must be defined');
 
-// Rider moves off Filling up once the server says a cab exists for them
+/* What the rider is allowed to be told, and when.
+ *
+ * This block previously asserted that a rider with a cab is shown "7 Pool full".
+ * That was the old contract and it was wrong in both directions: "Pool full" says
+ * "our team is confirming your cab", which is untrue once the cab exists, and there
+ * was no screen at all for a rider who had been pooled but whose pool was not yet
+ * full. The rider could also press a button to reach either screen themselves.
+ *
+ * The contract now, driven only by what the sheet says:
+ *   no pool                     -> stays where they are (booked, waiting)
+ *   pool, seats remaining       -> 6c Pool forming
+ *   pool, every seat taken      -> 7 Pool full      ("team is confirming your cab")
+ *   cab record exists / handed  -> 8 Confirmed      ("your cab is confirmed")
+ */
 (function(){
+  const at = () => indexWindow.cpScreen.now();
+  const push = (o) => indexWindow.updateRiderFromStatus(Object.assign(
+    { ok: true, ref: 'R101', status: 'filling', pay: 'none', cabs: [], pools: [] }, o));
+
   indexWindow.cpScreen.go('6 Filling up');
-  assert.strictEqual(indexWindow.cpScreen.now(), '6 Filling up');
-  indexWindow.updateRiderFromStatus({ ok: true, ref: 'R101', status: 'filling', pay: 'none', cabs: [] });
-  assert.strictEqual(indexWindow.cpScreen.now(), '6 Filling up', 'no cab yet: the rider stays on Filling up');
-  indexWindow.updateRiderFromStatus({ ok: true, ref: 'R101', status: 'confirmed', pay: 'none', cabs: [{ cabId: 'CB-101', seat: '', hoursLeft: 24 }] });
-  assert.strictEqual(indexWindow.cpScreen.now(), '7 Pool full', 'riderStatus with a cab must move the rider from Filling up to Pool full');
-  console.log('[PASS] riderStatus drives Filling up to Pool full only when a cab exists.');
+  assert.strictEqual(at(), '6 Filling up');
+
+  push({});
+  assert.strictEqual(at(), '6 Filling up', 'not pooled yet: the rider must not be moved');
+
+  push({ pools: [{ poolId:'PL-1', leg:'login', seater:4, seatsTaken:2, full:false, handed:false, status:'open' }] });
+  assert.strictEqual(at(), '6c Pool forming', 'pooled with seats left must show Pool forming, never Pool full');
+
+  push({ pools: [{ poolId:'PL-1', leg:'login', seater:4, seatsTaken:4, full:true, handed:false, status:'open' }] });
+  assert.strictEqual(at(), '7 Pool full', 'every seat taken must show Pool full');
+
+  push({ pools: [{ poolId:'PL-1', leg:'login', seater:4, seatsTaken:4, full:true, handed:false, status:'open' }],
+         cabs:  [{ cabId:'CB-101', leg:'login', seat:'', hoursLeft:24, cabStatus:'handed' }] });
+  assert.strictEqual(at(), '8 Confirmed', 'a cab record is the only thing that may say the cab is confirmed');
+
+  // The office breaking up a pool must walk the rider back, not strand them.
+  push({ pools: [{ poolId:'PL-1', leg:'login', seater:4, seatsTaken:2, full:false, handed:false, status:'open' }] });
+  assert.strictEqual(at(), '6c Pool forming', 'a pool that loses riders must take the rider back to Pool forming');
+
+  push({});
+  assert.strictEqual(at(), '6c Pool forming', 'removed from the pool entirely: the rider is left where they are, not advanced');
+
+  // A dismissed cab is not a confirmed cab.
+  push({ cabs: [{ cabId:'CB-102', leg:'login', cabStatus:'dismissed' }] });
+  assert.strictEqual(at(), '6c Pool forming', 'a dismissed cab must not read as confirmed');
+
+  console.log('[PASS] the rider link follows the office through all four stages, and never ahead of it.');
 })();
 
 // Test pollRiderStatus execution

@@ -2133,19 +2133,39 @@ var LEGS = { login:{ nm:'Login', sub:'home to office', ic:'sun',
                       anchor:'leaves the office at', other:'last drop' } };
 function anchorOf(p){ return LEGS[p.leg].anchor+' '+p.at; }
 
-/* ---- places, with real coordinates so the maps and the maths agree ---- */
+/* ---- places, with real coordinates so the maps and the maths agree ----
+   The eleven serviced areas below carry the owner's surveyed coordinates and are the
+   authoritative set: they must match SERVED_PICKUP / SERVED_DROP in index.html and the
+   Lat/Lng in the Zones tab, or the rider link and this panel will disagree about who is
+   in area. The remaining entries are ordinary neighbourhood pins used to place a rider
+   on the map, not zone centres, and are left as they were.
+   Jubilee Hills is the one serviced area the owner's list did not carry a coordinate
+   for; the value here is the long-standing one already used across both panels. */
 var PLACE = {
-  'Uppal X Roads'    :[17.4012,78.5590], 'Uppal Metro'      :[17.4005,78.5595],
+  /* serviced pickup areas */
+  'Uppal'            :[17.402509,78.561256],   /* includes Uppal X Roads */
+  'Uppal X Roads'    :[17.402509,78.561256],   /* same centre: one area, two names */
+  'Peerzadiguda'     :[17.397400,78.578300],
+  'Boduppal'         :[17.402890,78.582900],
+  'Medipally'        :[17.405000,78.605000],   /* approximate in the owner's list */
+  'Pocharam'         :[17.436610,78.642220],
+  'Ghatkesar'        :[17.449400,78.685300],
+  /* serviced drop areas */
+  'Hitech City'      :[17.450484,78.379757],
+  'Madhapur'         :[17.440556,78.391111],
+  'Jubilee Hills'    :[17.431900,78.407400],   /* not in the owner's list; existing value */
+  'Gachibowli'       :[17.437200,78.344400],
+  'Nanakramguda'     :[17.413876,78.344397],
+  'Financial District':[17.419967,78.328691],
+  /* other neighbourhood pins, for placing a rider on the map only */
+  'Uppal Metro'      :[17.4005,78.5595],
   'Survey of India'  :[17.3977,78.5578], 'Habsiguda'        :[17.4063,78.5447],
   'Tarnaka'          :[17.4256,78.5283], 'Nagole'           :[17.3680,78.5580],
-  'Boduppal'         :[17.4089,78.5897], 'Peerzadiguda'     :[17.4017,78.5805],
-  'Medipally'        :[17.4183,78.6090], 'Dammaiguda'       :[17.4869,78.5729],
+  'Dammaiguda'       :[17.4869,78.5729],
   'ECIL'             :[17.4769,78.5704], 'Nagaram'          :[17.5013,78.5839],
   'Kushaiguda'       :[17.4833,78.5583], 'AS Rao Nagar'     :[17.4902,78.5589],
   'Nacharam'         :[17.4262,78.5553], 'LB Nagar'         :[17.3457,78.5522], 'Kothapet'         :[17.3680,78.5370],
-  'Hitech City'      :[17.4435,78.3772], 'Gachibowli'       :[17.4401,78.3489],
-  'Madhapur'         :[17.4486,78.3908], 'Kondapur'         :[17.4647,78.3639],
-  'Financial District':[17.4162,78.3410],'Miyapur'          :[17.4966,78.3573]
+  'Kondapur'         :[17.4647,78.3639], 'Miyapur'          :[17.4966,78.3573]
 };
 function LL(n){ return PLACE[n] || OFFICE[n] && OFFICE[n].ll || [17.42,78.50]; }
 
@@ -2251,8 +2271,19 @@ function usableZones(ty){
   });
 }
 /* Which end of the commute a name belongs to, so a home pin is never matched against an
-   office circle and the other way round. */
-function zoneSide(place){ return OFFICE[place] ? 'Office' : 'Home'; }
+   office circle and the other way round. OFFICE is keyed by BUILDING ("Amazon, Hitech
+   City"), so a bare area name like "Hitech City" is not a key in it — testing only
+   OFFICE[place] sent every drop area off to be matched against pickup circles. An area
+   that any office sits in counts as the office end too. */
+function zoneSide(place){
+  if(OFFICE[place]) return 'Office';
+  for(var k in OFFICE) if(OFFICE[k] && OFFICE[k].area===place) return 'Office';
+  /* A name that is a drop zone in the sheet is the office end, whatever else it is. */
+  if(typeof ZONES!=='undefined' && ZONES.some(function(z){
+      return z.ty==='Office' && String(z.nm).toLowerCase()===String(place).toLowerCase(); }))
+    return 'Office';
+  return 'Home';
+}
 function zoneOf(place){
   var zs=usableZones(zoneSide(place));
   if(!zs.length) return null;
