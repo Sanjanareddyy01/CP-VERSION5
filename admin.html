@@ -2284,10 +2284,76 @@ function zoneSide(place){
     return 'Office';
   return 'Home';
 }
+/* ---------------------------------------------------------------
+   MEASURE THE RIDER'S PIN, NOT THEIR LABEL
+
+   A zone is a circle, and the only honest thing to test against it is the point the
+   rider actually dropped on the map. That point is in the sheet, in the "Home pin"
+   and "Office pin" columns, and the panel was ignoring it.
+
+   Instead it took the Home LABEL and looked it up in the hardcoded PLACE table. The
+   rider link writes labels like "Uppal · Uppal" and "Uppal · Uppal → commute", which
+   are not keys in PLACE, so LL() fell through to its default of [17.42, 78.50] — a
+   point in the middle of Hyderabad belonging to nobody. Every rider was then measured
+   from there: 9.2 km to Uppal, 17.8 km to Hitech City, 22.4 km to Gachibowli. All
+   outside a 5 km circle, so every single registration read "out of zone", whatever
+   the zone table said and however the radii were widened.
+
+   parsePin reads the stored coordinate; placeLL falls back to the label only when
+   there is no pin, and strips the decorations off it first. */
+function parsePin(s){
+  if(!s) return null;
+  var m=String(s).match(/(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/);
+  if(!m) return null;
+  var la=Number(m[1]), ln=Number(m[2]);
+  if(!isFinite(la)||!isFinite(ln)) return null;
+  if(la<-90||la>90||ln<-180||ln>180) return null;
+  if(la===0&&ln===0) return null;
+  return [la,ln];
+}
+/* "Uppal · Uppal → commute · Hitech City" is a label the rider link assembles for
+   display. The area name is the last segment before any arrow. */
+function placeKey(label){
+  var s=String(label||'').split('→')[0];
+  s=s.split('·').pop().trim();
+  return s;
+}
+function placeLL(label, pin){
+  var p=parsePin(pin);
+  if(p) return p;
+  var k=placeKey(label);
+  if(PLACE[k]) return PLACE[k];
+  if(OFFICE[k] && OFFICE[k].ll) return OFFICE[k].ll;
+  return LL(label);
+}
+/* The zone a coordinate falls in, on a given side of the commute. Returns the
+   containing circle, else the nearest one, else null. */
+function zoneAt(ll, side){
+  var zs=usableZones(side);
+  if(!zs.length || !ll) return null;
+  var best=null, near=null;
+  zs.forEach(function(z){
+    var d=road(hav(ll,[z.lat,z.lng]));
+    if(d<=z.km && (!best||d<best.d)) best={z:z,d:d};
+    if(!near||d<near.d) near={z:z,d:d};
+  });
+  return best?best.z:(near?near.z:null);
+}
+function inZoneAt(ll, side){
+  var zs=usableZones(side);
+  /* No usable circle at all means the table has not been filled in, not that the
+     city is unserved. */
+  if(!zs.length) return true;
+  if(!ll) return false;
+  for(var i=0;i<zs.length;i++) if(road(hav(ll,[zs[i].lat,zs[i].lng]))<=zs[i].km) return true;
+  return false;
+}
+function distToZone(ll, z){ return (ll&&z)?road(hav(ll,[z.lat,z.lng])):NaN; }
+
 function zoneOf(place){
-  var zs=usableZones(zoneSide(place));
+  var zs=usableZones(zoneSide(placeKey(place)));
   if(!zs.length) return null;
-  var ll=LL(place), best=null;
+  var ll=placeLL(place), best=null;
   zs.forEach(function(z){
     var d=road(hav(ll,[z.lat,z.lng]));
     if(d<=z.km && (!best||d<best.d)) best={z:z,d:d};
@@ -2311,6 +2377,56 @@ function inZone(place){
 /* True when the zone table cannot answer the question yet. */
 function zonesUnconfigured(){
   return usableZones('Home').length===0 || usableZones('Office').length===0;
+}
+
+/* ---------------------------------------------------------------
+   PROBLEMS IN THE ZONE AND PRICE TABLES, FOUND BEFORE THEY BITE
+
+   Both of the faults below stop a handover dead, and neither shows up anywhere
+   until somebody presses the button and the sheet refuses:
+
+     1. A pickup/drop pair with no price row. priceFor_ needs exactly one price;
+        with none it returns price_missing and the pool cannot be handed over.
+     2. Two circles of the same type that overlap but carry different prices.
+        A rider's pin lands in whichever centre is nearer, so two people on the
+        same street can be charged different amounts, decided by metres. That is
+        not a pricing policy, it is a coin toss, and it is worth shouting about.
+   --------------------------------------------------------------- */
+function zoneDataProblems(){
+  var out={ unpriced:[], overlap:[], ok:true };
+  if(typeof PRICE==='undefined') return out;
+  var P=usableZones('Home'), D=usableZones('Office');
+  var seat=function(row){ for(var k in row){ if(/^\d+$/.test(k) && Number(row[k])>0) return Number(row[k]); } return 0; };
+
+  P.forEach(function(h){
+    D.forEach(function(o){
+      var row=PRICE['Login|'+h.nm+'|'+o.nm];
+      if(!row || !seat(row)) out.unpriced.push({from:h.nm, to:o.nm});
+    });
+  });
+
+  var priceOf=function(z){
+    for(var i=0;i<D.length;i++){
+      var r=PRICE['Login|'+z.nm+'|'+D[i].nm];
+      if(r && seat(r)) return seat(r);
+    }
+    return 0;
+  };
+  var sides=[P,D];
+  sides.forEach(function(list){
+    for(var i=0;i<list.length;i++) for(var j=i+1;j<list.length;j++){
+      var a=list[i], b=list[j];
+      var gap=hav([a.lat,a.lng],[b.lat,b.lng]);
+      if(gap > (Number(a.km)+Number(b.km))) continue;   /* circles do not touch */
+      var pa=priceOf(a), pb=priceOf(b);
+      if(!pa || !pb || pa===pb) continue;
+      out.overlap.push({a:a.nm, b:b.nm, km:gap, pa:pa, pb:pb,
+                        ratio: Math.max(pa,pb)/Math.min(pa,pb)});
+    }
+  });
+  out.overlap.sort(function(x,y){ return y.ratio-x.ratio || x.km-y.km; });
+  out.ok = !out.unpriced.length && !out.overlap.length;
+  return out;
 }
 /* The price for one rider for one ride, from the pricing grid for their zone pair. */
 function priceFor(leg,home,office,seater){
@@ -3715,6 +3831,35 @@ function areasIn(cityName){
     if(usableZones('Home').length===0 || usableZones('Office').length===0){
       h+='<div class="ovl"><b>Pooling is stopped.</b> You need at least one pickup zone and one '+
         'office zone with a full centre and radius before any registration can be placed.</div>';
+    }
+    /* The two faults that stop a handover without saying so. Both are data, not code,
+       so the panel cannot fix them — but it can stop them being invisible. */
+    var prob=zoneDataProblems();
+    if(prob.overlap.length){
+      h+='<div class="ovl"><b>'+prob.overlap.length+' pair'+(prob.overlap.length>1?'s':'')+
+        ' of overlapping zones charge different prices.</b> A rider is matched to whichever '+
+        'centre their pin is nearer, so for anyone in the overlap the price is decided by '+
+        'metres rather than by policy. Retire one of each pair, or price them the same.<ul style="margin:6px 0 0 16px">';
+      prob.overlap.slice(0,6).forEach(function(o){
+        h+='<li>'+esc(o.a)+' and '+esc(o.b)+' — centres '+o.km.toFixed(2)+' km apart, '+
+          '₹'+o.pa+' vs ₹'+o.pb+(o.ratio>=2?' <b>('+Math.round(o.ratio)+'×)</b>':'')+'</li>';
+      });
+      h+='</ul></div>';
+    }
+    if(prob.unpriced.length){
+      h+='<div class="ovl"><b>'+prob.unpriced.length+' active route'+(prob.unpriced.length>1?'s have':' has')+
+        ' no price.</b> A pool on '+(prob.unpriced.length>1?'any of these':'this one')+
+        ' cannot be handed over — the handover needs exactly one price and finds none. '+
+        'Add a row in Pricing for each, or deactivate the zone.<ul style="margin:6px 0 0 16px">';
+      prob.unpriced.slice(0,10).forEach(function(u){
+        h+='<li>'+esc(u.from)+' → '+esc(u.to)+'</li>';
+      });
+      if(prob.unpriced.length>10) h+='<li>… and '+(prob.unpriced.length-10)+' more</li>';
+      h+='</ul></div>';
+    }
+    if(prob.ok && !gaps.length && usableZones('Home').length && usableZones('Office').length){
+      h+='<div class="why good" style="margin-top:0">'+ic('ok')+'<div><b>Zones and pricing are complete.</b> '+
+        'Every active route has one price and no two overlapping zones disagree on it.</div></div>';
     }
     var ov=overlaps();
     if(ov.length){
@@ -6174,8 +6319,17 @@ function SCRtoday(){
    whether their zone works, what they were quoted, and where they go.
    --------------------------------------------------------------- */
 /* The zone check is the same one the rider link runs the moment they drop a pin. */
+/* The coordinate to judge one end of a registration by: the rider's own pin first,
+   their label only as a fallback. */
+function regLL(r, end){
+  return end==='office' ? placeLL(r.office, r.officePin) : placeLL(r.home, r.homePin);
+}
+function regZoneOf(r, end){
+  return zoneAt(regLL(r,end), end==='office' ? 'Office' : 'Home');
+}
 function regZone(r){
-  var hz=zoneOf(r.home), oz=zoneOf(r.office);
+  var hLL=regLL(r,'home'), oLL=regLL(r,'office');
+  var hz=zoneAt(hLL,'Home'), oz=zoneAt(oLL,'Office');
   /* An unfilled Zones table is our problem, not the rider's. Calling it "out of zone"
      sent every registration to the waitlist and stopped pooling dead. */
   if(zonesUnconfigured())
@@ -6183,21 +6337,43 @@ function regZone(r){
       why:'The Zones table has no centre or radius set yet, so nobody can be matched to '+
         'an area. Fill in latitude, longitude and radius in Zones and pricing — until then '+
         'this is not a judgement about this rider.'};
-  if(!inZone(r.home))
-    return {ok:false,why:'Their pin is outside every pickup zone. Nearest is '+
-      (hz?hz.nm+', about '+road(hav(LL(r.home),[hz.lat,hz.lng])).toFixed(1)+' km away':'none'),
-      hz:hz,oz:oz};
-  if(!OFFICE[r.office])
-    return {ok:false,why:'We do not serve that office yet.',hz:hz,oz:oz};
+
+  /* No pin and a label we cannot place is not the same as being out of area. Say which
+     it is, because one is the rider's location and the other is our missing data. */
+  if(!r.homePin && !PLACE[placeKey(r.home)] && !OFFICE[placeKey(r.home)])
+    return {ok:false,nopin:true,hz:hz,oz:oz,
+      why:'No map pin was saved for their pickup, and "'+esc(placeKey(r.home)||'(blank)')+
+        '" is not an area we know, so we cannot tell whether they are in a zone. Ask them '+
+        'to reopen their link and drop a pin.'};
+
+  if(!inZoneAt(hLL,'Home'))
+    return {ok:false,hz:hz,oz:oz,
+      why:'Their pickup pin is outside every pickup circle. Nearest is '+
+        (hz?hz.nm+', about '+distToZone(hLL,hz).toFixed(1)+' km away (its radius is '+hz.km+' km)':'none')};
+
+  /* The office is judged the same way as the home: does the pin fall in a drop circle?
+     This used to test OFFICE[r.office], a table keyed by BUILDING ("Amazon, Hitech
+     City"). A label like "Hitech City / Madhapur" is not a key in it, so every rider
+     was told "we do not serve that office yet" even for offices squarely in a zone. */
+  if(!inZoneAt(oLL,'Office'))
+    return {ok:false,hz:hz,oz:oz,
+      why:'Their office pin is outside every drop circle. Nearest is '+
+        (oz?oz.nm+', about '+distToZone(oLL,oz).toFixed(1)+' km away (its radius is '+oz.km+' km)':'none')};
+
   return {ok:true,hz:hz,oz:oz,
     why:'Pickup sits in '+(hz?hz.nm:'a zone')+' and the drop in '+(oz?oz.nm:'a zone')+
       ', both of which we run.'};
 }
 function regRate(r){
-  var g = typeof PRICE!=='undefined' && zoneOf(r.home) && zoneOf(r.office) &&
-    PRICE['Login|'+zoneOf(r.home).nm+'|'+zoneOf(r.office).nm];
-  return {rate:priceFor('login',r.home,r.office,r.seater||4),
-          fromGrid: !!(g && g[String(r.seater||4)])};
+  /* Priced from the same two circles the zone check used. Deriving the zone one way for
+     "are they in area" and another way for "what do they pay" is how a rider ends up
+     approved and then unpriceable at handover. */
+  var hz=regZoneOf(r,'home'), oz=regZoneOf(r,'office');
+  var g = typeof PRICE!=='undefined' && hz && oz && PRICE['Login|'+hz.nm+'|'+oz.nm];
+  var seat=String(r.seater||4);
+  var rate = (g && Number(g[seat])>0) ? Number(g[seat])
+                                      : priceFor('login',r.home,r.office,r.seater||4);
+  return {rate:rate, fromGrid: !!(g && Number(g[seat])>0), hz:hz, oz:oz};
 }
 function regQuote(r){
   var d=Math.max((r.loginDays||[]).length,(r.logoutDays||[]).length);
@@ -14134,6 +14310,11 @@ function syncLiveSheetData(){
         ph: r['WhatsApp'] || '',
         home: r['Home'] || '',
         office: r['Office'] || '',
+        /* The coordinates the rider actually dropped. These, not the labels above, are
+           what the zone circles are tested against — see parsePin / zoneAt. The sheet
+           has carried them all along; the panel simply never read them. */
+        homePin: parsePin(r['Home pin']),
+        officePin: parsePin(r['Office pin']),
         seater: r['Seater'] ? +r['Seater'] : 4,
         loginAt: loginFmt,
         /* One Days column covers both legs, but a rider only travels a leg they booked a
